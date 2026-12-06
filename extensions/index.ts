@@ -11,14 +11,24 @@
  *   harness_plan_status    snapshot plan: node, completion, budget pressure, guidance
  *   harness_plan_report    finalisasi: tulis .harness/report.md (fase promoter)
  *
+ * Plus eksekusi lepas (detached):
+ *   harness_dispatch       jalankan sub agent sebagai proses latar, balas seketika
+ *   harness_jobs           daftar job latar + ekor log
+ *   harness_job_result     hasil satu job
+ *   harness_job_cancel     hentikan satu job
+ *
  * Penyimpanan: <cwd>/.harness/plan.json + report.md. Ditulis atomik + file lock
- * agar aman dipakai sub agents paralel (proses pi terpisah).
+ * agar aman dipakai sub agents paralel (proses pi terpisah). Job latar hidup di
+ * <cwd>/.harness/jobs/ dan tetap jalan walau pi ditutup; saat sesi berikutnya
+ * dibuka, watcher melanjutkan pemantauan dan mengirim hasilnya sebagai pesan.
  */
 
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 
@@ -104,6 +114,315 @@ function savePlan(cwd: string, plan: Plan) {
   fs.renameSync(tmp, planPath(cwd));
 }
 
+// ----------------------------------------------------------- detach jobs ---
+
+/**
+ * Satu unit kerja latar: satu sub agent, satu tugas, satu proses `pi -p`.
+ * Proses dijalankan oleh runner terpisah (detached) sehingga pi boleh lanjut
+ * bekerja — atau ditutup — tanpa membunuh pekerjaan itu.
+ */
+interface Job {
+  id: string;
+  nodeId?: string;
+  agent: string;
+  task: string;
+  cwd: string;
+  model?: string;
+  status: "running" | "done" | "failed";
+  pid?: number;
+  startedAt: number;
+  endedAt?: number;
+  exitCode?: number;
+  result?: string;
+  error?: string;
+  usage?: { cost?: number | { total?: number }; input?: number; output?: number; turns?: number };
+}
+
+function jobsDir(cwd: string) {
+  return path.join(harnessDir(cwd), "jobs");
+}
+function jobFile(cwd: string, id: string, ext: string) {
+  return path.join(jobsDir(cwd), `${id}.${ext}`);
+}
+
+/**
+ * Runner terpisah: men-spawn `pi -p`, menyalin keluarannya ke log, lalu menulis
+ * .result.json sekali di akhir (juga saat gagal). Karena hasil selalu mendarat
+ * sebagai berkas, pemantau tidak perlu bergantung pada pid atau hidupnya pi.
+ */
+const RUNNER_VERSION = "1";
+const RUNNER_SRC = `import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+
+const spec = JSON.parse(fs.readFileSync(process.argv[2], "utf-8"));
+let finished = false;
+let lastText = "";
+let model = null;
+let stopReason = null;
+let errorMessage = null;
+let usage = null;
+let stderrTail = "";
+const logFd = fs.openSync(spec.logPath, "a");
+
+function finish(code, extra) {
+  if (finished) return;
+  finished = true;
+  const payload = Object.assign(
+    {
+      exitCode: code,
+      output: lastText,
+      model: model,
+      stopReason: stopReason,
+      errorMessage: errorMessage,
+      usage: usage,
+      stderr: stderrTail.slice(-4000),
+      endedAt: Date.now(),
+    },
+    extra || {},
+  );
+  const tmp = spec.resultPath + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2));
+  fs.renameSync(tmp, spec.resultPath);
+  try { fs.closeSync(logFd); } catch {}
+}
+
+let child;
+try {
+  child = spawn(spec.command, spec.args, {
+    cwd: spec.cwd,
+    env: spec.env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+} catch (err) {
+  finish(1, { errorMessage: "spawn gagal: " + err.message });
+  process.exit(1);
+}
+
+let buffer = "";
+function handle(line) {
+  if (!line.trim()) return;
+  let ev;
+  try { ev = JSON.parse(line); } catch { return; }
+  if (ev.type !== "message_end" || !ev.message || ev.message.role !== "assistant") return;
+  const m = ev.message;
+  for (const part of m.content || []) if (part.type === "text") lastText = part.text;
+  if (m.model) model = m.model;
+  if (m.stopReason) stopReason = m.stopReason;
+  if (m.errorMessage) errorMessage = m.errorMessage;
+  if (m.usage) usage = m.usage;
+}
+
+child.stdout.on("data", (chunk) => {
+  const text = chunk.toString();
+  try { fs.writeSync(logFd, text); } catch {}
+  buffer += text;
+  const lines = buffer.split("\\n");
+  buffer = lines.pop() || "";
+  for (const line of lines) handle(line);
+});
+
+child.stderr.on("data", (chunk) => {
+  const text = chunk.toString();
+  try { fs.writeSync(logFd, text); } catch {}
+  stderrTail += text;
+  if (stderrTail.length > 20000) stderrTail = stderrTail.slice(-20000);
+});
+
+child.on("error", (err) => finish(1, { errorMessage: "spawn gagal: " + err.message }));
+child.on("close", (code) => {
+  if (buffer.trim()) handle(buffer);
+  finish(code === null ? 1 : code);
+  process.exit(0);
+});
+`;
+
+function ensureRunner(cwd: string): string {
+  fs.mkdirSync(jobsDir(cwd), { recursive: true });
+  const runner = path.join(jobsDir(cwd), "runner.mjs");
+  const stamp = path.join(jobsDir(cwd), ".runner-version");
+  if (!fs.existsSync(runner) || fs.readFileSync(stamp, "utf-8").trim() !== RUNNER_VERSION) {
+    fs.writeFileSync(runner, RUNNER_SRC);
+    fs.writeFileSync(stamp, RUNNER_VERSION);
+  }
+  return runner;
+}
+
+interface AgentSpec {
+  name: string;
+  model?: string;
+  tools?: string[];
+  systemPrompt: string;
+}
+
+/** Cari definisi agent: direktori user dulu, `.pi/agents` proyek menang. */
+function findAgent(cwd: string, name: string): AgentSpec | undefined {
+  const dirs: string[] = [path.join(getAgentDir(), "agents")];
+  let cur = cwd;
+  while (true) {
+    const candidate = path.join(cur, ".pi", "agents");
+    if (fs.existsSync(candidate)) {
+      dirs.push(candidate);
+      break;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  let found: AgentSpec | undefined;
+  for (const dir of dirs) {
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.name.endsWith(".md")) continue;
+      try {
+        const raw = fs.readFileSync(path.join(dir, entry.name), "utf-8");
+        const { frontmatter, body } = parseFrontmatter<Record<string, string>>(raw);
+        if (frontmatter.name !== name) continue;
+        const tools = frontmatter.tools
+          ?.split(",")
+          .map((t) => t.trim())
+          .filter(Boolean);
+        found = {
+          name,
+          model: frontmatter.model,
+          tools: tools && tools.length ? tools : undefined,
+          systemPrompt: body,
+        };
+      } catch {
+        /* berkas rusak: lewati */
+      }
+    }
+  }
+  return found;
+}
+
+function getPiInvocation(args: string[]): { command: string; args: string[] } {
+  const currentScript = process.argv[1];
+  const isBunVirtualScript = currentScript?.startsWith("/$bunfs/root/");
+  if (currentScript && !isBunVirtualScript && fs.existsSync(currentScript)) {
+    return { command: process.execPath, args: [currentScript, ...args] };
+  }
+  const execName = path.basename(process.execPath).toLowerCase();
+  if (!/^(node|bun)(\.exe)?$/.test(execName)) return { command: process.execPath, args };
+  return { command: "pi", args };
+}
+
+function saveJob(cwd: string, job: Job) {
+  fs.mkdirSync(jobsDir(cwd), { recursive: true });
+  const target = jobFile(cwd, job.id, "job.json");
+  const tmp = `${target}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(job, null, 2));
+  fs.renameSync(tmp, target);
+}
+
+function loadJobs(cwd: string): Job[] {
+  try {
+    return fs
+      .readdirSync(jobsDir(cwd))
+      .filter((f) => f.endsWith(".job.json"))
+      .map((f) => {
+        try {
+          return JSON.parse(fs.readFileSync(path.join(jobsDir(cwd), f), "utf-8")) as Job;
+        } catch {
+          return undefined;
+        }
+      })
+      .filter((j): j is Job => !!j)
+      .sort((a, b) => a.startedAt - b.startedAt);
+  } catch {
+    return [];
+  }
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function tailFile(file: string, maxBytes = 6000): string {
+  try {
+    const size = fs.statSync(file).size;
+    const start = Math.max(0, size - maxBytes);
+    const fd = fs.openSync(file, "r");
+    const buf = Buffer.alloc(size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    fs.closeSync(fd);
+    return buf.toString("utf-8");
+  } catch {
+    return "";
+  }
+}
+
+function spawnJob(
+  cwd: string,
+  input: { agent: string; task: string; nodeId?: string; cwd?: string; model?: string },
+): Job {
+  const spec = findAgent(cwd, input.agent);
+  if (!spec) throw new Error(`agent tak dikenal: "${input.agent}" — periksa ~/.pi/agent/agents`);
+  fs.mkdirSync(jobsDir(cwd), { recursive: true });
+
+  const id = `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const args = ["--mode", "json", "-p", "--no-session"];
+  const model = (input.model ?? spec.model)?.trim();
+  if (model) args.push("--model", model);
+  if (spec.tools?.length) args.push("--tools", spec.tools.join(","));
+  if (spec.systemPrompt.trim()) {
+    const promptPath = jobFile(cwd, id, "prompt.md");
+    fs.writeFileSync(promptPath, spec.systemPrompt, { mode: 0o600 });
+    args.push("--append-system-prompt", promptPath);
+  }
+  args.push(`Task: ${input.task}`);
+  const invocation = getPiInvocation(args);
+
+  const runner = ensureRunner(cwd);
+  const specPath = jobFile(cwd, id, "spec.json");
+  fs.writeFileSync(
+    specPath,
+    JSON.stringify(
+      {
+        command: invocation.command,
+        args: invocation.args,
+        cwd: input.cwd ?? cwd,
+        env: { ...process.env, PI_SUBAGENT: "1", PI_AGENT_NAME: input.agent, PI_HARNESS_JOB: id },
+        logPath: jobFile(cwd, id, "log"),
+        resultPath: jobFile(cwd, id, "result.json"),
+      },
+      null,
+      2,
+    ),
+  );
+
+  const child = spawn(process.execPath, [runner, specPath], {
+    cwd,
+    detached: true,
+    stdio: "ignore",
+    env: process.env,
+  });
+  child.unref();
+
+  const job: Job = {
+    id,
+    nodeId: input.nodeId,
+    agent: input.agent,
+    task: input.task,
+    cwd: input.cwd ?? cwd,
+    model,
+    status: "running",
+    pid: child.pid,
+    startedAt: Date.now(),
+  };
+  saveJob(cwd, job);
+  return job;
+}
+
 interface Snapshot {
   planId: string;
   goal: string;
@@ -173,6 +492,144 @@ function hasCycle(nodes: Record<string, PlanNode>, id: string, deps: string[]): 
 }
 
 export default function (pi: ExtensionAPI) {
+  // Watcher job latar. Dinyalakan saat job pertama dilepas (atau saat sesi
+  // dibuka dan masih ada job jalan), dimatikan di session_shutdown. Prosesnya
+  // sendiri detached: menutup pi tidak membunuh pekerjaan yang sedang jalan.
+  let watcher: ReturnType<typeof setInterval> | null = null;
+  let watchedCwd: string | null = null;
+  let ticking = false;
+  let lastUi:
+    | { cwd: string; ui?: { setStatus?: (key: string, text?: string) => void } }
+    | null = null;
+
+  function jobSummary(job: Job): string {
+    const secs = Math.round(((job.endedAt ?? Date.now()) - job.startedAt) / 1000);
+    const where = job.nodeId ? ` · node ${job.nodeId}` : "";
+    return `[${job.status}] ${job.id} · ${job.agent}${where} · ${secs}s`;
+  }
+
+  function notifyJobs(cwd: string, finished: Job[]) {
+    const chunks = finished.map((job) => {
+      const head = jobSummary(job);
+      const body =
+        job.status === "done"
+          ? (job.result?.trim() || "(selesai tanpa keluaran teks)").slice(0, 2500)
+          : `GAGAL: ${job.error ?? "tanpa alasan"}\n\nEkor log:\n${tailFile(jobFile(cwd, job.id, "log"), 1500).slice(-1500)}`;
+      return `${head}\n${body}`;
+    });
+    const body = [
+      "HARNESS JOB SELESAI — hasil latar sudah tersedia. Lanjutkan plan.",
+      "",
+      ...chunks,
+      "",
+      "Berikutnya: harness_job_result <id> untuk hasil penuh · harness_node_status untuk memperbarui node · harness_dispatch untuk melepas pekerjaan berikutnya.",
+    ].join("\n");
+    try {
+      pi.sendMessage(
+        { customType: "harness-job", content: body, display: true, details: { jobs: finished.map((j) => j.id) } },
+        { deliverAs: "followUp", triggerTurn: process.env.HARNESS_AUTOWAKE !== "0" },
+      );
+    } catch {
+      /* sesi bisa saja sudah ditutup */
+    }
+  }
+
+  function tick(cwd: string) {
+    if (ticking) return;
+    ticking = true;
+    void finalizeAndNotify(cwd)
+      .catch(() => {
+        /* satu tick gagal tidak boleh membunuh watcher */
+      })
+      .finally(() => {
+        ticking = false;
+      });
+  }
+
+  /**
+   * Finalisasi di dalam file lock: dua sesi pi yang memantau project yang sama
+   * tidak boleh sama-sama menutup job lalu mengirim notifikasi ganda.
+   */
+  async function finalizeAndNotify(cwd: string) {
+    const pending = loadJobs(cwd).filter((j) => j.status === "running");
+    const finished: Job[] = pending.length
+      ? await withLock(cwd, () => {
+          const done: Job[] = [];
+          for (const job of loadJobs(cwd).filter((j) => j.status === "running")) {
+            const resultPath = jobFile(cwd, job.id, "result.json");
+            if (fs.existsSync(resultPath)) {
+              let res: { exitCode?: number; output?: string; errorMessage?: string; usage?: Job["usage"]; endedAt?: number } = {};
+              try {
+                res = JSON.parse(fs.readFileSync(resultPath, "utf-8"));
+              } catch {
+                res = {};
+              }
+              const ok = (res.exitCode ?? 1) === 0 && !res.errorMessage;
+              job.status = ok ? "done" : "failed";
+              job.exitCode = res.exitCode;
+              job.endedAt = res.endedAt ?? Date.now();
+              job.result = res.output ?? "";
+              job.error = res.errorMessage ?? (ok ? undefined : `exit ${res.exitCode ?? "?"}`);
+              job.usage = res.usage;
+              saveJob(cwd, job);
+              done.push(job);
+              continue;
+            }
+            // Runner mati sebelum sempat menulis hasil (mis. dibunuh) — jangan menggantung.
+            if (job.pid && Date.now() - job.startedAt > 3000 && !pidAlive(job.pid)) {
+              job.status = "failed";
+              job.error = "runner berhenti tanpa menulis hasil";
+              job.endedAt = Date.now();
+              saveJob(cwd, job);
+              done.push(job);
+            }
+          }
+          return done;
+        })
+      : [];
+
+    const stillRunning = loadJobs(cwd).filter((j) => j.status === "running").length;
+    try {
+      lastUi?.ui?.setStatus?.("harness", stillRunning > 0 ? `harness: ${stillRunning} job latar` : undefined);
+    } catch {
+      /* UI opsional (print/RPC mode) */
+    }
+    if (finished.length) notifyJobs(cwd, finished);
+    // Tidak ada job tersisa: hentikan polling, nyalakan lagi saat dispatch berikutnya.
+    if (stillRunning === 0 && watcher) stopWatcher();
+  }
+
+  function ensureWatcher(cwd: string) {
+    watchedCwd = cwd;
+    if (watcher) return;
+    watcher = setInterval(() => {
+      if (watchedCwd) tick(watchedCwd);
+    }, 2000);
+    watcher.unref?.();
+    try {
+      tick(cwd);
+    } catch {
+      /* abaikan */
+    }
+  }
+
+  function stopWatcher() {
+    if (watcher) {
+      clearInterval(watcher);
+      watcher = null;
+    }
+    watchedCwd = null;
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    lastUi = ctx;
+    if (loadJobs(ctx.cwd).some((j) => j.status === "running")) ensureWatcher(ctx.cwd);
+  });
+
+  pi.on("session_shutdown", () => {
+    stopWatcher();
+  });
+
   pi.registerTool({
     name: "harness_plan_open",
     label: "Harness: Open Plan",
@@ -191,6 +648,34 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       return withLock(ctx.cwd, () => {
+        // Guard 1: subagent tidak boleh membuka/menimpa plan orchestrator.
+        // Plan adalah milik orchestrator; subagent cukup harness_plan_status
+        // + harness_node_status pada plan yang sudah ada.
+        if (process.env.PI_SUBAGENT === "1") {
+          if (fs.existsSync(planPath(ctx.cwd))) {
+            return text(
+              "SUBAGENT GUARD: plan aktif sudah dimiliki orchestrator — JANGAN membuka/meng-reset plan. " +
+                "Gunakan plan yang ada: cek harness_plan_status untuk melihat node, lalu tandai node Anda " +
+                "via harness_node_status.\n" +
+                JSON.stringify(snapshot(ctx.cwd), null, 2),
+            );
+          }
+          return text(
+            "SUBAGENT GUARD: belum ada plan di project ini dan subagent tidak boleh membuat plan. " +
+              "Lanjutkan tugas tanpa harness (atau minta orchestrator membuka plan); " +
+              "laporkan hasil dan bukti di balasan akhir Anda.",
+          );
+        }
+        // Guard 2: hormati parameter reset — tanpa reset:true, plan yang sudah
+        // aktif dipakai ulang (idempotent), bukan ditimpa diam-diam.
+        if (fs.existsSync(planPath(ctx.cwd)) && params.reset !== true) {
+          const existing = loadPlan(ctx.cwd);
+          return text(
+            `Plan sudah aktif — dipakai ulang (reset tidak diset). ID: ${existing.id}. ` +
+              `Panggil ulang dengan reset:true bila memang ingin mulai plan baru.\n` +
+              JSON.stringify(snapshot(ctx.cwd), null, 2),
+          );
+        }
         const now = Date.now();
         const plan: Plan = {
           id: `plan-${now.toString(36)}`,
@@ -331,7 +816,198 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-    // ------------------------------------------------------------------ #
+
+  // ------------------------------------------------------- detached tools ---
+
+  pi.registerTool({
+    name: "harness_dispatch",
+    label: "Harness: Dispatch (latar)",
+    description: [
+      "Lepas sub agent sebagai job LATAR (proses terpisah, detached) dan balas seketika — pi tidak menunggu.",
+      "Hasil tiap job dikirim otomatis sebagai pesan 'harness-job' saat selesai (bahkan setelah pi ditutup lalu dibuka lagi).",
+      "Pakai ini, bukan subagent, bila langkah berikutnya tidak membutuhkan hasil itu sekarang.",
+    ].join(" "),
+    promptSnippet: "Dispatch sub agents as detached background jobs; keep working, results arrive as messages",
+    promptGuidelines: [
+      "Use harness_dispatch instead of subagent when you do not need the result before your next step; the result arrives later as a 'harness-job' message.",
+      "After harness_dispatch returns, continue with independent work instead of polling; a harness-job message will wake you with the results.",
+    ],
+    parameters: Type.Object({
+      tasks: Type.Array(
+        Type.Object({
+          agent: Type.String({ description: "Nama agent (mis. explorer, fixer, oracle)" }),
+          task: Type.String({ description: "Tugas lengkap untuk agent itu" }),
+          nodeId: Type.Optional(Type.String({ description: "Node plan yang diwakili job ini (otomatis ditandai running)" })),
+          cwd: Type.Optional(Type.String({ description: "Direktori kerja job" })),
+          model: Type.Optional(Type.String({ description: "Override model (default dari definisi agent)" })),
+        }),
+        { description: "Daftar job yang dilepas bersamaan" },
+      ),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      lastUi = ctx;
+      if (process.env.PI_SUBAGENT === "1") {
+        return text(
+          "SUBAGENT GUARD: job latar hanya boleh dilepas orchestrator. Kerjakan tugas Anda langsung; " +
+            "hasil dan bukti cukup dilaporkan di balasan akhir (lalu orchestrator menandai node).",
+        );
+      }
+      if (!params.tasks.length) return text("Tidak ada tugas — job tidak dilepas.");
+
+      return withLock(ctx.cwd, () => {
+        const plan = fs.existsSync(planPath(ctx.cwd)) ? loadPlan(ctx.cwd) : undefined;
+        const jobs: Job[] = [];
+        const warnings: string[] = [];
+        for (const task of params.tasks) {
+          const job = spawnJob(ctx.cwd, task);
+          jobs.push(job);
+          if (!task.nodeId) continue;
+          const node = plan?.nodes[task.nodeId];
+          if (!node) {
+            warnings.push(`nodeId "${task.nodeId}" tidak ada di plan — job tetap dilepas`);
+            continue;
+          }
+          node.status = "running";
+          node.note = `job ${job.id} dilepas (latar)`;
+          plan!.trace.push({ ts: Date.now(), nodeId: node.id, status: "running", note: node.note });
+        }
+        if (plan) savePlan(ctx.cwd, plan);
+        ensureWatcher(ctx.cwd);
+
+        const lines = [
+          `Dilepas ${jobs.length} job latar. Pi TIDAK menunggu — lanjutkan pekerjaan lain sekarang.`,
+          "",
+          ...jobs.map((j) => `- ${jobSummary(j)} · selesai → pesan otomatis`),
+          ...warnings.map((w) => `- ⚠️ ${w}`),
+          "",
+          "Cek kapan saja: harness_jobs · hasil penuh: harness_job_result <id>. Watcher mengirim hasil sebagai pesan saat job berakhir.",
+        ];
+        return text(lines.join("\n"));
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: "harness_jobs",
+    label: "Harness: Jobs",
+    description: "Daftar job latar (running/done/failed) plus ekor log opsional. Cek murah, tidak menunggu.",
+    promptSnippet: "List detached harness jobs and their status",
+    parameters: Type.Object({
+      all: Type.Optional(Type.Boolean({ description: "true = tampilkan semua job, bukan 12 terakhir" })),
+      tailLines: Type.Optional(Type.Number({ description: "Baris ekor log per job (default 0)" })),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      lastUi = ctx;
+      const jobs = loadJobs(ctx.cwd);
+      if (!jobs.length) return text("Belum ada job latar di project ini.");
+      const shown = params.all ? jobs : jobs.slice(-12);
+      const tailLines = Math.max(0, Math.min(40, params.tailLines ?? 0));
+      const blocks = shown.map((job) => {
+        const head = `${jobSummary(job)} · ${job.task.replace(/\s+/g, " ").slice(0, 90)}`;
+        if (!tailLines) return head;
+        const tail = tailFile(jobFile(ctx.cwd, job.id, "log"))
+          .split("\n")
+          .filter((l) => l.trim())
+          .slice(-tailLines)
+          .join("\n");
+        return `${head}\n${tail}`;
+      });
+      const running = jobs.filter((j) => j.status === "running").length;
+      return text([`${jobs.length} job (${running} jalan, ${jobs.length - running} selesai)`, "", ...blocks].join("\n"));
+    },
+  });
+
+  pi.registerTool({
+    name: "harness_job_result",
+    label: "Harness: Job Result",
+    description: "Hasil satu job latar: status, durasi, biaya, dan keluaran akhir. Job yang masih jalan membalas ekor log.",
+    promptSnippet: "Read one detached harness job result",
+    parameters: Type.Object({
+      jobId: Type.String({ description: "id job, mis. job-m1x2abcd" }),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      lastUi = ctx;
+      const job = loadJobs(ctx.cwd).find((j) => j.id === params.jobId);
+      if (!job) throw new Error(`harness_job_result: job tak dikenal: ${params.jobId}`);
+      const header = [
+        jobSummary(job),
+        `agent: ${job.agent}${job.model ? ` (${job.model})` : ""}`,
+        `tugas: ${job.task}`,
+      ].join("\n");
+      if (job.status === "running") {
+        const tail = tailFile(jobFile(ctx.cwd, job.id, "log"), 3000);
+        return text(`${header}\n\nMASIH JALAN. Ekor log:\n${tail || "(belum ada keluaran)"}`);
+      }
+      const cost = typeof job.usage?.cost === "number" ? job.usage.cost : job.usage?.cost?.total;
+      const turns = job.usage.turns ? ` · ${job.usage.turns} giliran` : "";
+      const usage = job.usage
+        ? `\n\nbiaya: $${(cost ?? 0).toFixed(6)} · token masuk ${job.usage.input ?? 0} / keluar ${job.usage.output ?? 0}${turns}`
+        : "";
+      const body = job.status === "done" ? job.result || "(tanpa keluaran teks)" : `GAGAL: ${job.error ?? "tanpa alasan"}`;
+      return text(`${header}${usage}\n\n${body.slice(0, 8000)}`);
+    },
+  });
+
+  pi.registerTool({
+    name: "harness_job_cancel",
+    label: "Harness: Job Cancel",
+    description: "Hentikan satu job latar (SIGTERM ke seluruh grup prosesnya) dan tandai gagal-dibatalkan.",
+    promptSnippet: "Cancel a detached harness job",
+    parameters: Type.Object({
+      jobId: Type.String({ description: "id job yang dihentikan" }),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      lastUi = ctx;
+      return withLock(ctx.cwd, () => {
+        const job = loadJobs(ctx.cwd).find((j) => j.id === params.jobId);
+        if (!job) throw new Error(`harness_job_cancel: job tak dikenal: ${params.jobId}`);
+        if (job.status !== "running") return text(`Job ${job.id} sudah ${job.status} — tidak ada yang dibatalkan.`);
+        if (job.pid) {
+          try {
+            process.kill(-job.pid, "SIGTERM");
+          } catch {
+            try {
+              process.kill(job.pid, "SIGTERM");
+            } catch {
+              /* sudah mati */
+            }
+          }
+        }
+        job.status = "failed";
+        job.error = "dibatalkan";
+        job.endedAt = Date.now();
+        saveJob(ctx.cwd, job);
+        return text(`Job ${job.id} dibatalkan.`);
+      });
+    },
+  });
+
+  pi.registerCommand("harness-jobs", {
+    description: "Job harness latar: status ringkas, atau hasil lengkap dengan /harness-jobs <id>",
+    handler: async (args, ctx) => {
+      lastUi = ctx;
+      const jobs = loadJobs(ctx.cwd);
+      if (!jobs.length) {
+        ctx.ui.notify("Belum ada job latar.", "info");
+        return;
+      }
+      const wanted = args.trim();
+      if (wanted) {
+        const job = jobs.find((j) => j.id === wanted);
+        if (!job) {
+          ctx.ui.notify(`Job ${wanted} tidak dikenal.`, "warning");
+          return;
+        }
+        ctx.ui.notify(`${jobSummary(job)}\n${job.result ?? job.error ?? "(belum ada hasil)"}`.slice(0, 1500), "info");
+        return;
+      }
+      const running = jobs.filter((j) => j.status === "running").length;
+      const lines = jobs.slice(-6).map(jobSummary);
+      ctx.ui.notify(`${jobs.length} job · ${running} jalan\n${lines.join("\n")}`, "info");
+    },
+  });
+
+  // ------------------------------------------------------------------ #
   // Agent seeding — distribusikan definisi agent (agents/*.md) ke pool
   // agent user (~/.pi/agent/agents/). Idempotent & non-destruktif: file
   // yang sudah ada (termasuk kustomisasi user) TIDAK pernah ditimpa.
@@ -364,12 +1040,12 @@ function moduleDir(): string {
 /** Salin definisi agent bawaan ke pool agent user bila belum ada. */
 function seedAgents(): void {
   try {
-    const agentsSrc = path.resolve(moduleDir(), "..", "agents");
+    // Paket: <repo>/agents · salinan berkas tunggal: ./agents di sebelah index.ts.
+    const agentsSrc = [path.resolve(moduleDir(), "..", "agents"), path.resolve(moduleDir(), "agents")].find((p) =>
+      fs.existsSync(p),
+    );
+    if (!agentsSrc) return; // tidak ada bundel agent: bukan kesalahan (instalasi satu berkas)
     const agentsDest = path.join(getAgentDir(), "agents");
-    if (!fs.existsSync(agentsSrc)) {
-      console.error(`[pi-agentic-harness] seed skipped: agents dir not found at ${agentsSrc}`);
-      return;
-    }
     fs.mkdirSync(agentsDest, { recursive: true });
     let installed = 0;
     for (const file of fs.readdirSync(agentsSrc)) {
