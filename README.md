@@ -108,6 +108,14 @@ pi-agentic-harness/
 Runtime artifacts inside a project (never committed): `.harness/plan.json`,
 `.harness/report.md`, `.harness/jobs/<id>.{job.json,spec.json,log,result.json}`.
 
+### Cleanup of previous runs
+
+`harness_plan_report` archives leftovers older than the current plan (loose `.harness/`
+files and finished jobs from earlier runs), and `harness_plan_open` archives the whole
+previous run before creating a new plan. Files move to `.harness/arsip/<stamp>-<label>/`
+— nothing is deleted, running jobs and the current plan's `plan.json`/`report.md` are
+never touched — so every new harness run starts from a clean `.harness/`.
+
 Start `pi`, create a plan, and inspect `.harness/plan.json` while work proceeds —
 the plan is an auditable trace of every step, who did it, and its evidence.
 

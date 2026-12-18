@@ -16,5 +16,8 @@
   },
   "pi": {
     "extensions": ["./extensions"]
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types test/cleanup.test.mjs"
   }
 }

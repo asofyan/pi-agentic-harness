@@ -31,6 +31,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
+import { cleanupHarness } from "./cleanup";
 
 // ---------------------------------------------------------------- state ---
 
@@ -676,6 +677,12 @@ export default function (pi: ExtensionAPI) {
               JSON.stringify(snapshot(ctx.cwd), null, 2),
           );
         }
+        // Run lama diarsipkan dulu supaya setiap plan baru mulai bersih:
+        // plan.json, report.md, dan jobs run sebelumnya pindah ke .harness/arsip/.
+        const swept = cleanupHarness(ctx.cwd, loadJobs(ctx.cwd), {
+          includePlanFiles: true,
+          label: "run-lama",
+        });
         const now = Date.now();
         const plan: Plan = {
           id: `plan-${now.toString(36)}`,
@@ -691,7 +698,10 @@ export default function (pi: ExtensionAPI) {
           },
         };
         savePlan(ctx.cwd, plan);
-        return text(`Plan dibuka: ${plan.id}\n${JSON.stringify(snapshot(ctx.cwd), null, 2)}`);
+        const archived = swept
+          ? `\nSisa run sebelumnya diarsipkan: ${path.relative(ctx.cwd, swept.archiveDir)} (${swept.files} berkas)`
+          : "";
+        return text(`Plan dibuka: ${plan.id}${archived}\n${JSON.stringify(snapshot(ctx.cwd), null, 2)}`);
       });
     },
   });
@@ -790,6 +800,13 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       return withLock(ctx.cwd, () => {
+        const plan = loadPlan(ctx.cwd);
+        // Task selesai: sisa run SEBELUM plan ini (berkas lebih tua dari
+        // plan.createdAt) diarsipkan. plan.json & report.md run ini tetap.
+        const swept = cleanupHarness(ctx.cwd, loadJobs(ctx.cwd), {
+          since: plan.createdAt,
+          label: "sisa",
+        });
         const snap = snapshot(ctx.cwd);
         const s = snap;
         const report = [
@@ -807,6 +824,12 @@ export default function (pi: ExtensionAPI) {
         ];
         if (params.communicate) {
           report.push("", "## Komunikasi (promoter)", "", "- (menunggu draf promoter: changelog / release note / announcement)");
+        }
+        if (swept) {
+          report.push(
+            "",
+            `**Arsip sisa run sebelumnya:** \`${path.relative(ctx.cwd, swept.archiveDir)}\` (${swept.files} berkas)`,
+          );
         }
         const out = report.join("\n");
         fs.mkdirSync(harnessDir(ctx.cwd), { recursive: true });
