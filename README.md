@@ -4,15 +4,16 @@ Fryxell-style **harness backbone** for [pi](https://github.com/earendil-works/pi
 plan → execute → verify → communicate loop for work delegated to sub-agents.
 
 Inspired by Scott Fryxell's *[The Harness Is the Thing](https://scott-fryxell.github.io/blog/the-harness-is-the-thing/)*
-and the *[Building an Advanced Agentic Harness](https://data4sci.com/blog/building-an-advanced-agentic-harness)*
+and the *[Building an Advanced Agentic Harness](https://data4sci.com/blog/building-an-advanced-harness)*
 series (planner/worker/critic separation, DAG plans, budgets, verification hierarchy).
 
 ## What's inside
 
 | Part | What it does |
 |------|--------------|
-| `extensions/index.ts` | Registers **9 harness tools** callable by the orchestrator *and* any sub-agent: `harness_plan_open`, `harness_add_node`, `harness_node_status`, `harness_plan_status`, `harness_plan_report`, plus the detached-job set `harness_dispatch`, `harness_jobs`, `harness_job_result`, `harness_job_cancel` (and the `/harness-jobs` slash command). Plan state lives in `<project>/.harness/plan.json` (atomic writes + cross-process file lock); background jobs live in `<project>/.harness/jobs/`. |
-| `extensions/index.ts` (detached runner) | `harness_dispatch` spawns one detached `pi -p --mode json` per task through a small runner (`node .harness/jobs/runner.mjs`). Close pi and the jobs keep running; reopen the project and the watcher resumes, delivering each result as a `harness-job` message. |
+| `extensions/index.ts` | Registers **11 harness tools** callable by the orchestrator *and* any sub-agent: the plan set `harness_plan_open`, `harness_add_node`, `harness_node_status`, `harness_plan_status`, `harness_plan_report`, plus the background-job set `harness_dispatch`, `harness_jobs`, `harness_job_result`, `harness_job_cancel`, `harness_job_send`, `harness_job_close` (and the `/harness-jobs` slash command). Plan state lives in `<project>/.harness/plan.json` (atomic writes + cross-process file lock); background jobs live in `<project>/.harness/jobs/`. |
+| `extensions/jobs.ts` | Durable job lifecycle: file lock with ownership token, finalize-on-read, per-turn claim for delivery, runner v3 (result written atomically even on crash). |
+| `extensions/index.ts` (detached runner) | `harness_dispatch` spawns one detached `pi --mode json -p --session <abs .harness/jobs/<id>.session.jsonl>` per task through a small runner (`node .harness/jobs/runner.mjs`) — each job keeps a **persistent pi session**. Close pi and the jobs keep running; reopen the project and the watcher resumes, delivering each per-turn result as a `harness-job` message. |
 | `extensions/index.ts` (agent seeding) | After registering the tools, the same extension seeds `agents/*.md` into `~/.pi/agent/agents/` on `session_start`. **Idempotent & non-destructive** — existing agent files (incl. your customizations) are never overwritten. |
 | `agents/*.md` | **8 phase-aligned sub-agent definitions** mapping to the Fryxell arc, each with a mandatory *Harness Protocol* (open plan → mark node running → do work → mark done/failed with evidence): |
 
@@ -60,7 +61,7 @@ Every non-trivial task flows through the harness:
 1. harness_plan_open      goal = one sentence
 2. harness_add_node       nodes per phase: explore → plan → worker → critic → promoter (deps + acceptance)
 3. subagent()             delegate a node you need answered in the very next step (blocks)
-   harness_dispatch       …or hand a node to a detached job and keep working (does not block)
+   harness_dispatch       …or hand nodes to background jobs and keep working (does not block)
 4. harness_plan_status    check pressure; > 0.9 → degrade to cheap checks (tests/lint)
 5. harness_plan_report    finalize .harness/report.md, then @promoter communicates the work
 ```
@@ -68,28 +69,66 @@ Every non-trivial task flows through the harness:
 Failure policy mirrors the data4sci harness: `missing_info` → **re-plan** (not blind
 retry), `transient` → retry with backoff, `tool_misuse` → self-correct, `fatal` → halt.
 
-## Detached jobs — wait without being blocked
+## Detached jobs — the day-long main-session loop
 
 `subagent()` blocks the turn until the child `pi` exits. `harness_dispatch` does not:
+each task becomes a background job running in **its own process group with its own
+persistent pi session** — closing pi does not kill it. You keep working in the main
+session; the result comes back as a message, and you decide what to do with it.
 
 ```
-harness_dispatch ─► runner (detached, own process group) ─► pi -p --mode json
-        │                                                     │
-        └── returns in ~10 ms, pi keeps working               └── writes <id>.result.json
-                                                                          │
-watcher (2 s tick) ─► job done ─► pi.sendMessage({ customType: "harness-job" },
-                                                { deliverAs: "followUp", triggerTurn: true })
+harness_dispatch A B C ─► runner detached (own process group) ─► pi --mode json -p
+        │                                                             │
+        └── returns in ~10 ms, main session keeps working             └── writes <id>.turn-N.result.json
+                                                                                 │
+watcher (2 s tick) ─► finished & unclaimed ─► pi.sendMessage({ customType: "harness-job" },
+                                               { deliverAs: "followUp", triggerTurn: true })
 ```
 
-| Property | Value |
+A concrete flow:
+
+```
+1. harness_dispatch  [{agent:"explorer", task:"…"}, {agent:"fixer", task:"…"}]
+   → two jobs run in the background; you keep working on something else
+2. minutes later a "harness-job" message arrives → the turn wakes
+   → harness_job_result <id>        read the result (a read marks it read: no later re-notify)
+3. more work needed from that subagent?
+   → harness_job_send <id> "lanjut bagian 2…"     ← SAME conversation, turn 2
+   → its result arrives as another harness-job message
+4. done with that job?
+   → harness_job_close <id>         session file kept; reopen later with
+                                     harness_job_send <id> "…" reopen:true
+5. back to work — nobody is blocking you.
+```
+
+### Persistence & delivery semantics
+
+| Aspect | Behavior |
 |---|---|
-| Detach | `spawn(..., { detached: true })` + `unref()` — closing pi does not kill the job |
-| Result | `.harness/jobs/<id>.result.json` — final assistant text, exit code, model, usage/cost |
-| Wake-up | the watcher sends a `harness-job` message; pi continues the plan from it |
-| Restart-safe | `session_start` resumes watching jobs still `running` when pi was closed mid-flight |
-| Two sessions | finalisation happens inside the file lock — no duplicate notifications |
+| Prompt | initial turn `Task: …`; follow-ups `Lanjutan: …` (passed after `--`) |
+| Session | every job has `.harness/jobs/<id>.session.jsonl`; `harness_job_send` continues the same conversation (turn increments; result `<id>.turn-<N>.result.json`; log gets an `=== turn N ===` marker) |
+| Send while running | refused — there is no queue; wait for the result, or cancel/close first |
+| Close | `harness_job_close` kills a running turn and marks the job closed; the session file is kept, reopen later with `harness_job_send … reopen:true` |
+| Cancel | `harness_job_cancel` cancels only the current turn; the job stays open and continuable |
+| Notifications | one per turn; the watcher (2 s tick) finalizes under the file lock and claims finished-undelivered jobs before sending — no duplicate notifications across sessions; on send failure the claim is released (compare-and-clear) |
+| Restart | `session_start` picks up finished-but-undelivered results in the next session |
+| Headless | sessions in `print`/`json` mode (no UI) do **not** watch/claim/deliver — a short `pi -p` in the same repo cannot swallow your results; read them with `harness_job_result` (or `/harness-jobs <id>`) instead |
+| Read-once | reading a finished result via `harness_job_result` / `/harness-jobs <id>` sets `readAt` so it is never auto-notified later; subagents don't set `readAt` |
+| Single main session | the supported model is **one main (TUI/RPC) session per project** |
+| Subagent guard | subagents (`PI_SUBAGENT=1`) never watch/notify and cannot dispatch/send/close/cancel background jobs |
 | Opt out of waking | `HARNESS_AUTOWAKE=0` delivers the result as a message without starting a turn |
 | Poll cheaply | `harness_jobs` (status + log tail) · `harness_job_result <id>` · `harness_job_cancel <id>` |
+
+### Durability
+
+- Runner v3 writes the result **atomically even on errors** (uncaughtException /
+  unhandledRejection / exit); per-turn result files with legacy turn-1 `result.json` fallback.
+- A dead/undefined runner pid past a 3 s grace → `failed` (`runner berhenti tanpa menulis hasil`).
+- The job lock carries an ownership token; stale takeover only when mtime > 10 s **and**
+  the owner pid is dead.
+- `spec.json` and `prompt.md` are written mode `0600`; the session transcript is
+  `chmod 0600` after finalize. Cleanup archives job files (incl. session & turn results)
+  of old, non-running jobs.
 
 Each job carries the agent name, the plan `nodeId` it represents (the node is marked
 `running` on dispatch), and its working directory; the agent definition supplies the
@@ -101,12 +140,28 @@ model, tool allowlist and system prompt.
 pi-agentic-harness/
 ├── package.json          # pi manifest (extensions only; agents ship as data + installer)
 ├── extensions/
-│   └── index.ts          # harness_* tools + detached job runner + agent seeding (idempotent)
+│   ├── index.ts          # harness_* tools + watcher/notifikasi + agent seeding (idempotent)
+│   └── jobs.ts           # durable job lifecycle: lock, finalize, claim, runner v3
+├── test/
+│   ├── cleanup.test.mjs  # 3 scenarios: arsip/cleanup plan & job lama
+│   └── jobs.test.mjs     # 6 scenarios: runner e2e, pickup durable, finalize/dead-runner,
+│                         #   lock ownership, multi-turn sesi, reset/legacy/grace
 └── agents/               # 8 agent definitions (source of truth)
 ```
 
 Runtime artifacts inside a project (never committed): `.harness/plan.json`,
-`.harness/report.md`, `.harness/jobs/<id>.{job.json,spec.json,log,result.json}`.
+`.harness/report.md`, `.harness/jobs/<id>.{job.json,spec.json,prompt.md,log,session.jsonl,turn-N.result.json,result.json}`
+(`spec.json` & `prompt.md` mode 0600).
+
+Run the tests:
+
+```bash
+npm test    # node --experimental-strip-types test/cleanup.test.mjs && …/test/jobs.test.mjs
+```
+
+Verified end-to-end with pi 1.7.0: dispatch → detached job completes → next session
+notified → `harness_job_send` resumes the same child session (recalls the prior turn)
+→ next session notified for turn 2.
 
 ### Cleanup of previous runs
 
@@ -125,4 +180,4 @@ MIT — see [LICENSE](LICENSE). Agent definitions and harness tooling are origin
 work of this repository's author; the ideas (planner/worker/critic, DAG plans,
 budgets, verification hierarchy) follow the openly-published work of
 [Scott Fryxell](https://scott-fryxell.github.io/blog/the-harness-is-the-thing/)
-and [Data For Science](https://data4sci.com/blog/building-an-advanced-agentic-harness).
+and [Data For Science](https://data4sci.com/blog/building-an-advanced-harness).

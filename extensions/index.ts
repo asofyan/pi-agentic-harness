@@ -15,7 +15,9 @@
  *   harness_dispatch       jalankan sub agent sebagai proses latar, balas seketika
  *   harness_jobs           daftar job latar + ekor log
  *   harness_job_result     hasil satu job
- *   harness_job_cancel     hentikan satu job
+ *   harness_job_send       lanjutkan job yang sama (turn berikutnya, sesi persisten)
+ *   harness_job_close      tutup job (sesi tetap tersimpan untuk reopen)
+ *   harness_job_cancel     hentikan turn job yang sedang jalan
  *
  * Penyimpanan: <cwd>/.harness/plan.json + report.md. Ditulis atomik + file lock
  * agar aman dipakai sub agents paralel (proses pi terpisah). Job latar hidup di
@@ -32,6 +34,25 @@ import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { cleanupHarness } from "./cleanup";
+import {
+  type Job,
+  beginNextTurn,
+  canSendTurn,
+  claimDeliveries,
+  ensureRunner,
+  finalizeJobs,
+  finalizeRunningLocked,
+  harnessDir,
+  jobFile,
+  jobsDir,
+  loadJobs,
+  needsWatcher,
+  releaseDeliveries,
+  resultPathForTurn,
+  saveJob,
+  tailFile,
+  withLock,
+} from "./jobs";
 
 // ---------------------------------------------------------------- state ---
 
@@ -63,39 +84,8 @@ interface Plan {
 
 const DEFAULTS = { maxCalls: 40, maxSeconds: 3600 };
 
-function harnessDir(cwd: string) {
-  return path.join(cwd, ".harness");
-}
 function planPath(cwd: string) {
   return path.join(harnessDir(cwd), "plan.json");
-}
-function lockPath(cwd: string) {
-  return path.join(harnessDir(cwd), ".lock");
-}
-
-/** File lock sederhana antir-proses (sub agents = proses pi terpisah). */
-async function withLock<T>(cwd: string, fn: () => T): Promise<T> {
-  const lock = lockPath(cwd);
-  fs.mkdirSync(harnessDir(cwd), { recursive: true });
-  const deadline = Date.now() + 5000;
-  let fd: number | undefined;
-  while (!fd) {
-    try {
-      fd = fs.openSync(lock, "wx");
-    } catch {
-      if (Date.now() > deadline) throw new Error("harness: timeout menunggu file lock");
-      await new Promise((r) => setTimeout(r, 50));
-      if (fs.existsSync(lock) && Date.now() - fs.statSync(lock).mtimeMs > 10_000) {
-        try { fs.unlinkSync(lock); } catch { /* ignore */ }
-      }
-    }
-  }
-  try {
-    return await fn();
-  } finally {
-    try { fs.closeSync(fd); } catch { /* ignore */ }
-    try { fs.unlinkSync(lock); } catch { /* ignore */ }
-  }
 }
 
 function loadPlan(cwd: string): Plan {
@@ -115,138 +105,7 @@ function savePlan(cwd: string, plan: Plan) {
   fs.renameSync(tmp, planPath(cwd));
 }
 
-// ----------------------------------------------------------- detach jobs ---
-
-/**
- * Satu unit kerja latar: satu sub agent, satu tugas, satu proses `pi -p`.
- * Proses dijalankan oleh runner terpisah (detached) sehingga pi boleh lanjut
- * bekerja — atau ditutup — tanpa membunuh pekerjaan itu.
- */
-interface Job {
-  id: string;
-  nodeId?: string;
-  agent: string;
-  task: string;
-  cwd: string;
-  model?: string;
-  status: "running" | "done" | "failed";
-  pid?: number;
-  startedAt: number;
-  endedAt?: number;
-  exitCode?: number;
-  result?: string;
-  error?: string;
-  usage?: { cost?: number | { total?: number }; input?: number; output?: number; turns?: number };
-}
-
-function jobsDir(cwd: string) {
-  return path.join(harnessDir(cwd), "jobs");
-}
-function jobFile(cwd: string, id: string, ext: string) {
-  return path.join(jobsDir(cwd), `${id}.${ext}`);
-}
-
-/**
- * Runner terpisah: men-spawn `pi -p`, menyalin keluarannya ke log, lalu menulis
- * .result.json sekali di akhir (juga saat gagal). Karena hasil selalu mendarat
- * sebagai berkas, pemantau tidak perlu bergantung pada pid atau hidupnya pi.
- */
-const RUNNER_VERSION = "1";
-const RUNNER_SRC = `import { spawn } from "node:child_process";
-import * as fs from "node:fs";
-
-const spec = JSON.parse(fs.readFileSync(process.argv[2], "utf-8"));
-let finished = false;
-let lastText = "";
-let model = null;
-let stopReason = null;
-let errorMessage = null;
-let usage = null;
-let stderrTail = "";
-const logFd = fs.openSync(spec.logPath, "a");
-
-function finish(code, extra) {
-  if (finished) return;
-  finished = true;
-  const payload = Object.assign(
-    {
-      exitCode: code,
-      output: lastText,
-      model: model,
-      stopReason: stopReason,
-      errorMessage: errorMessage,
-      usage: usage,
-      stderr: stderrTail.slice(-4000),
-      endedAt: Date.now(),
-    },
-    extra || {},
-  );
-  const tmp = spec.resultPath + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2));
-  fs.renameSync(tmp, spec.resultPath);
-  try { fs.closeSync(logFd); } catch {}
-}
-
-let child;
-try {
-  child = spawn(spec.command, spec.args, {
-    cwd: spec.cwd,
-    env: spec.env,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-} catch (err) {
-  finish(1, { errorMessage: "spawn gagal: " + err.message });
-  process.exit(1);
-}
-
-let buffer = "";
-function handle(line) {
-  if (!line.trim()) return;
-  let ev;
-  try { ev = JSON.parse(line); } catch { return; }
-  if (ev.type !== "message_end" || !ev.message || ev.message.role !== "assistant") return;
-  const m = ev.message;
-  for (const part of m.content || []) if (part.type === "text") lastText = part.text;
-  if (m.model) model = m.model;
-  if (m.stopReason) stopReason = m.stopReason;
-  if (m.errorMessage) errorMessage = m.errorMessage;
-  if (m.usage) usage = m.usage;
-}
-
-child.stdout.on("data", (chunk) => {
-  const text = chunk.toString();
-  try { fs.writeSync(logFd, text); } catch {}
-  buffer += text;
-  const lines = buffer.split("\\n");
-  buffer = lines.pop() || "";
-  for (const line of lines) handle(line);
-});
-
-child.stderr.on("data", (chunk) => {
-  const text = chunk.toString();
-  try { fs.writeSync(logFd, text); } catch {}
-  stderrTail += text;
-  if (stderrTail.length > 20000) stderrTail = stderrTail.slice(-20000);
-});
-
-child.on("error", (err) => finish(1, { errorMessage: "spawn gagal: " + err.message }));
-child.on("close", (code) => {
-  if (buffer.trim()) handle(buffer);
-  finish(code === null ? 1 : code);
-  process.exit(0);
-});
-`;
-
-function ensureRunner(cwd: string): string {
-  fs.mkdirSync(jobsDir(cwd), { recursive: true });
-  const runner = path.join(jobsDir(cwd), "runner.mjs");
-  const stamp = path.join(jobsDir(cwd), ".runner-version");
-  if (!fs.existsSync(runner) || fs.readFileSync(stamp, "utf-8").trim() !== RUNNER_VERSION) {
-    fs.writeFileSync(runner, RUNNER_SRC);
-    fs.writeFileSync(stamp, RUNNER_VERSION);
-  }
-  return runner;
-}
+// ------------------------------------------------------- detached jobs ---
 
 interface AgentSpec {
   name: string;
@@ -312,54 +171,69 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
   return { command: "pi", args };
 }
 
-function saveJob(cwd: string, job: Job) {
-  fs.mkdirSync(jobsDir(cwd), { recursive: true });
-  const target = jobFile(cwd, job.id, "job.json");
-  const tmp = `${target}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(job, null, 2));
-  fs.renameSync(tmp, target);
-}
+/** Satu turn: bangun args pi (sesi persisten) + tulis spec + spawn runner detached. */
+function spawnTurnRunner(
+  cwd: string,
+  job: Job,
+  spec: AgentSpec,
+  prompt: string,
+  turn: number,
+): number | undefined {
+  const sessionFile = job.sessionFile ?? path.resolve(jobsDir(cwd), `${job.id}.session.jsonl`);
+  job.sessionFile = sessionFile;
 
-function loadJobs(cwd: string): Job[] {
+  const args = ["--mode", "json", "-p", "--session", sessionFile];
+  const model = (job.model ?? spec.model)?.trim();
+  if (model) args.push("--model", model);
+  if (spec.tools?.length) args.push("--tools", spec.tools.join(","));
+  if (spec.systemPrompt.trim()) {
+    const promptPath = jobFile(cwd, job.id, "prompt.md");
+    fs.writeFileSync(promptPath, spec.systemPrompt, { mode: 0o600 });
+    args.push("--append-system-prompt", promptPath);
+  }
+  args.push("--", prompt);
+  const invocation = getPiInvocation(args);
+
+  const runner = ensureRunner(cwd);
+  const specPath = jobFile(cwd, job.id, "spec.json");
+  // spec.json memuat seluruh process.env (bisa berisi kredensial): owner-only.
+  fs.writeFileSync(
+    specPath,
+    JSON.stringify(
+      {
+        command: invocation.command,
+        args: invocation.args,
+        cwd: job.cwd,
+        env: {
+          ...process.env,
+          PI_SUBAGENT: "1",
+          PI_AGENT_NAME: job.agent,
+          PI_HARNESS_JOB: job.id,
+          PI_HARNESS_JOB_TURN: String(turn),
+        },
+        logPath: jobFile(cwd, job.id, "log"),
+        resultPath: resultPathForTurn(cwd, job.id, turn),
+        turn,
+      },
+      null,
+      2,
+    ),
+    { mode: 0o600 },
+  );
   try {
-    return fs
-      .readdirSync(jobsDir(cwd))
-      .filter((f) => f.endsWith(".job.json"))
-      .map((f) => {
-        try {
-          return JSON.parse(fs.readFileSync(path.join(jobsDir(cwd), f), "utf-8")) as Job;
-        } catch {
-          return undefined;
-        }
-      })
-      .filter((j): j is Job => !!j)
-      .sort((a, b) => a.startedAt - b.startedAt);
+    fs.chmodSync(specPath, 0o600);
   } catch {
-    return [];
+    /* best-effort: filesystem tanpa dukungan chmod */
   }
-}
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-function tailFile(file: string, maxBytes = 6000): string {
-  try {
-    const size = fs.statSync(file).size;
-    const start = Math.max(0, size - maxBytes);
-    const fd = fs.openSync(file, "r");
-    const buf = Buffer.alloc(size - start);
-    fs.readSync(fd, buf, 0, buf.length, start);
-    fs.closeSync(fd);
-    return buf.toString("utf-8");
-  } catch {
-    return "";
-  }
+  const child = spawn(process.execPath, [runner, specPath], {
+    cwd,
+    detached: true,
+    stdio: "ignore",
+    env: process.env,
+  });
+  child.unref();
+  return child.pid;
 }
 
 function spawnJob(
@@ -371,44 +245,9 @@ function spawnJob(
   fs.mkdirSync(jobsDir(cwd), { recursive: true });
 
   const id = `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-  const args = ["--mode", "json", "-p", "--no-session"];
+  const now = Date.now();
+  const sessionFile = path.resolve(jobsDir(cwd), `${id}.session.jsonl`);
   const model = (input.model ?? spec.model)?.trim();
-  if (model) args.push("--model", model);
-  if (spec.tools?.length) args.push("--tools", spec.tools.join(","));
-  if (spec.systemPrompt.trim()) {
-    const promptPath = jobFile(cwd, id, "prompt.md");
-    fs.writeFileSync(promptPath, spec.systemPrompt, { mode: 0o600 });
-    args.push("--append-system-prompt", promptPath);
-  }
-  args.push(`Task: ${input.task}`);
-  const invocation = getPiInvocation(args);
-
-  const runner = ensureRunner(cwd);
-  const specPath = jobFile(cwd, id, "spec.json");
-  fs.writeFileSync(
-    specPath,
-    JSON.stringify(
-      {
-        command: invocation.command,
-        args: invocation.args,
-        cwd: input.cwd ?? cwd,
-        env: { ...process.env, PI_SUBAGENT: "1", PI_AGENT_NAME: input.agent, PI_HARNESS_JOB: id },
-        logPath: jobFile(cwd, id, "log"),
-        resultPath: jobFile(cwd, id, "result.json"),
-      },
-      null,
-      2,
-    ),
-  );
-
-  const child = spawn(process.execPath, [runner, specPath], {
-    cwd,
-    detached: true,
-    stdio: "ignore",
-    env: process.env,
-  });
-  child.unref();
-
   const job: Job = {
     id,
     nodeId: input.nodeId,
@@ -417,11 +256,37 @@ function spawnJob(
     cwd: input.cwd ?? cwd,
     model,
     status: "running",
-    pid: child.pid,
-    startedAt: Date.now(),
+    startedAt: now,
+    turn: 1,
+    turnStartedAt: now,
+    sessionFile,
   };
+  job.pid = spawnTurnRunner(cwd, job, spec, `Task: ${input.task}`, 1);
   saveJob(cwd, job);
   return job;
+}
+
+/** Transkrip sesi anak owner-only, best-effort (job selesai via cancel/close). */
+function chmodSessionFile(sessionFile: string | undefined): void {
+  if (!sessionFile) return;
+  try {
+    fs.chmodSync(sessionFile, 0o600);
+  } catch {
+    /* file sesi belum ada / sudah dihapus */
+  }
+}
+
+function killJobGroup(pid: number | undefined): void {
+  if (!pid) return;
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      /* sudah mati */
+    }
+  }
 }
 
 interface Snapshot {
@@ -494,49 +359,64 @@ function hasCycle(nodes: Record<string, PlanNode>, id: string, deps: string[]): 
 
 export default function (pi: ExtensionAPI) {
   // Watcher job latar. Dinyalakan saat job pertama dilepas (atau saat sesi
-  // dibuka dan masih ada job jalan), dimatikan di session_shutdown. Prosesnya
-  // sendiri detached: menutup pi tidak membunuh pekerjaan yang sedang jalan.
+  // dibuka dan masih ada job jalan / hasil belum terkirim), dimatikan di
+  // session_shutdown. Prosesnya sendiri detached: menutup pi tidak membunuh
+  // pekerjaan yang sedang jalan.
   let watcher: ReturnType<typeof setInterval> | null = null;
   let watchedCwd: string | null = null;
   let ticking = false;
+  let tickAgain = false;
   let lastUi:
-    | { cwd: string; ui?: { setStatus?: (key: string, text?: string) => void } }
+    | { cwd: string; hasUI?: boolean; ui?: { setStatus?: (key: string, text?: string) => void } }
     | null = null;
 
   function jobSummary(job: Job): string {
-    const secs = Math.round(((job.endedAt ?? Date.now()) - job.startedAt) / 1000);
+    const since = job.turnStartedAt ?? job.startedAt;
+    const secs = Math.round(((job.endedAt ?? Date.now()) - since) / 1000);
     const where = job.nodeId ? ` · node ${job.nodeId}` : "";
-    return `[${job.status}] ${job.id} · ${job.agent}${where} · ${secs}s`;
+    const turn = (job.turn ?? 1) > 1 ? ` · turn ${job.turn}` : "";
+    const closed = job.closed ? " · closed" : "";
+    return `[${job.status}] ${job.id} · ${job.agent}${where}${turn}${closed} · ${secs}s`;
   }
 
-  function notifyJobs(cwd: string, finished: Job[]) {
+  function notifyJobs(cwd: string, finished: Job[]): boolean {
     const chunks = finished.map((job) => {
       const head = jobSummary(job);
       const body =
         job.status === "done"
           ? (job.result?.trim() || "(selesai tanpa keluaran teks)").slice(0, 2500)
           : `GAGAL: ${job.error ?? "tanpa alasan"}\n\nEkor log:\n${tailFile(jobFile(cwd, job.id, "log"), 1500).slice(-1500)}`;
-      return `${head}\n${body}`;
+      const hint = job.closed
+        ? "(closed — reopen via harness_job_send reopen:true)"
+        : `Lanjutkan: harness_job_send ${job.id} "<instruksi>" · Tutup: harness_job_close ${job.id}`;
+      return `${head}\n${body}\n${hint}`;
     });
     const body = [
       "HARNESS JOB SELESAI — hasil latar sudah tersedia. Lanjutkan plan.",
       "",
       ...chunks,
       "",
-      "Berikutnya: harness_job_result <id> untuk hasil penuh · harness_node_status untuk memperbarui node · harness_dispatch untuk melepas pekerjaan berikutnya.",
+      "Berikutnya: harness_job_result <id> untuk hasil penuh · harness_job_send <id> \"<instruksi>\" untuk melanjutkan sesi yang sama · harness_job_close <id> untuk menutup · harness_dispatch untuk melepas pekerjaan berikutnya.",
     ].join("\n");
+    // Sesi non-UI (-p/RPC) tidak diajak memulai turn baru: pesan masuk konteks
+    // tanpa balapan dengan prompt awal (yang membuat prompt() pi melempar error).
+    const wake = process.env.HARNESS_AUTOWAKE !== "0" && lastUi?.hasUI !== false;
     try {
       pi.sendMessage(
         { customType: "harness-job", content: body, display: true, details: { jobs: finished.map((j) => j.id) } },
-        { deliverAs: "followUp", triggerTurn: process.env.HARNESS_AUTOWAKE !== "0" },
+        { deliverAs: "followUp", triggerTurn: wake },
       );
+      return true;
     } catch {
-      /* sesi bisa saja sudah ditutup */
+      return false; // sesi bisa saja sudah ditutup — pemanggil melepas klaim
     }
   }
 
   function tick(cwd: string) {
-    if (ticking) return;
+    if (ticking) {
+      tickAgain = true; // ada pemicu baru saat tick berjalan: ulangi setelah selesai
+      return;
+    }
     ticking = true;
     void finalizeAndNotify(cwd)
       .catch(() => {
@@ -544,65 +424,47 @@ export default function (pi: ExtensionAPI) {
       })
       .finally(() => {
         ticking = false;
+        if (tickAgain) {
+          tickAgain = false;
+          if (watcher) tick(watchedCwd ?? cwd);
+          return;
+        }
+        // Berhenti hanya bila tak ada job jalan DAN tak ada hasil belum terkirim/terbaca.
+        const cwdNow = watchedCwd ?? cwd;
+        if (watcher && !needsWatcher(cwdNow)) stopWatcher();
       });
   }
 
   /**
-   * Finalisasi di dalam file lock: dua sesi pi yang memantau project yang sama
-   * tidak boleh sama-sama menutup job lalu mengirim notifikasi ganda.
+   * Finalisasi + klaim di dalam file lock: dua sesi pi yang memantau project
+   * yang sama tidak boleh sama-sama menutup job lalu mengirim notifikasi ganda.
+   * deliveredAt diisi sebelum lock dilepas; gagal kirim -> klaim dilepas lagi.
    */
   async function finalizeAndNotify(cwd: string) {
-    const pending = loadJobs(cwd).filter((j) => j.status === "running");
-    const finished: Job[] = pending.length
-      ? await withLock(cwd, () => {
-          const done: Job[] = [];
-          for (const job of loadJobs(cwd).filter((j) => j.status === "running")) {
-            const resultPath = jobFile(cwd, job.id, "result.json");
-            if (fs.existsSync(resultPath)) {
-              let res: { exitCode?: number; output?: string; errorMessage?: string; usage?: Job["usage"]; endedAt?: number } = {};
-              try {
-                res = JSON.parse(fs.readFileSync(resultPath, "utf-8"));
-              } catch {
-                res = {};
-              }
-              const ok = (res.exitCode ?? 1) === 0 && !res.errorMessage;
-              job.status = ok ? "done" : "failed";
-              job.exitCode = res.exitCode;
-              job.endedAt = res.endedAt ?? Date.now();
-              job.result = res.output ?? "";
-              job.error = res.errorMessage ?? (ok ? undefined : `exit ${res.exitCode ?? "?"}`);
-              job.usage = res.usage;
-              saveJob(cwd, job);
-              done.push(job);
-              continue;
-            }
-            // Runner mati sebelum sempat menulis hasil (mis. dibunuh) — jangan menggantung.
-            if (job.pid && Date.now() - job.startedAt > 3000 && !pidAlive(job.pid)) {
-              job.status = "failed";
-              job.error = "runner berhenti tanpa menulis hasil";
-              job.endedAt = Date.now();
-              saveJob(cwd, job);
-              done.push(job);
-            }
-          }
-          return done;
-        })
-      : [];
-
+    const claimed = await claimDeliveries(cwd);
+    if (claimed.length && !notifyJobs(cwd, claimed)) {
+      // sendMessage melempar (mis. sesi ditutup): lepas klaim supaya dicoba tick berikutnya.
+      await releaseDeliveries(cwd, claimed.map((j) => ({ id: j.id, deliveredAt: j.deliveredAt })));
+    }
     const stillRunning = loadJobs(cwd).filter((j) => j.status === "running").length;
     try {
       lastUi?.ui?.setStatus?.("harness", stillRunning > 0 ? `harness: ${stillRunning} job latar` : undefined);
     } catch {
       /* UI opsional (print/RPC mode) */
     }
-    if (finished.length) notifyJobs(cwd, finished);
-    // Tidak ada job tersisa: hentikan polling, nyalakan lagi saat dispatch berikutnya.
-    if (stillRunning === 0 && watcher) stopWatcher();
   }
 
   function ensureWatcher(cwd: string) {
+    // Sesi headless (-p/json, hasUI=false) tidak boleh mengklaim/mengirim hasil:
+    // proses pi -p singkat di repo yang sama bisa menelan notifikasi job milik
+    // sesi TUI/RPC utama. Headless tetap bisa membaca hasil via harness_job_result
+    // (finalize-on-read tetap bekerja tanpa watcher).
+    if (lastUi?.hasUI === false) return;
     watchedCwd = cwd;
-    if (watcher) return;
+    if (watcher) {
+      tick(cwd); // job baru saat watcher sudah hidup: jangan sampai terlewat
+      return;
+    }
     watcher = setInterval(() => {
       if (watchedCwd) tick(watchedCwd);
     }, 2000);
@@ -624,7 +486,12 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     lastUi = ctx;
-    if (loadJobs(ctx.cwd).some((j) => j.status === "running")) ensureWatcher(ctx.cwd);
+    // Subagent (proses pi anak) tidak boleh ikut memantau/mengirim notifikasi
+    // job — itu tugas sesi utama; anak bisa memicu run/notifikasi ganda.
+    if (process.env.PI_SUBAGENT === "1") return;
+    // Lanjutkan pemantauan bila ada job jalan ATAU hasil selesai yang belum
+    // terkirim/terbaca — hasil dari sesi pi sebelumnya dikirim saat sesi dibuka.
+    if (needsWatcher(ctx.cwd)) ensureWatcher(ctx.cwd);
   });
 
   pi.on("session_shutdown", () => {
@@ -847,13 +714,15 @@ export default function (pi: ExtensionAPI) {
     label: "Harness: Dispatch (latar)",
     description: [
       "Lepas sub agent sebagai job LATAR (proses terpisah, detached) dan balas seketika — pi tidak menunggu.",
-      "Hasil tiap job dikirim otomatis sebagai pesan 'harness-job' saat selesai (bahkan setelah pi ditutup lalu dibuka lagi).",
+      "Tiap job memakai sesi pi persisten (--session): hasil tiap turn dikirim otomatis sebagai pesan 'harness-job' di sesi TUI/RPC yang menonton job (bertahan walau pi ditutup lalu dibuka lagi). Di sesi headless (print/json) tidak ada watcher — baca hasil dengan harness_job_result.",
+      "Lanjutkan percakapan job yang sama dengan harness_job_send; tutup dengan harness_job_close (sesi tetap tersimpan).",
       "Pakai ini, bukan subagent, bila langkah berikutnya tidak membutuhkan hasil itu sekarang.",
     ].join(" "),
-    promptSnippet: "Dispatch sub agents as detached background jobs; keep working, results arrive as messages",
+    promptSnippet: "Dispatch persistent-session sub agents as detached background jobs; keep working, results arrive as messages",
     promptGuidelines: [
       "Use harness_dispatch instead of subagent when you do not need the result before your next step; the result arrives later as a 'harness-job' message.",
       "After harness_dispatch returns, continue with independent work instead of polling; a harness-job message will wake you with the results.",
+      "Each job keeps a persistent pi session: harness_job_send <id> \"<follow-up>\" continues the SAME conversation; harness_job_close <id> closes it (session retained).",
     ],
     parameters: Type.Object({
       tasks: Type.Array(
@@ -877,17 +746,27 @@ export default function (pi: ExtensionAPI) {
       }
       if (!params.tasks.length) return text("Tidak ada tugas — job tidak dilepas.");
 
-      return withLock(ctx.cwd, () => {
+      // Spawn tiap task terisolasi: satu task gagal (mis. agent tak dikenal)
+      // tidak boleh membatalkan task lain atau meninggalkan node half-marked.
+      const { jobs, warnings } = await withLock(ctx.cwd, () => {
         const plan = fs.existsSync(planPath(ctx.cwd)) ? loadPlan(ctx.cwd) : undefined;
-        const jobs: Job[] = [];
-        const warnings: string[] = [];
+        const spawned: Job[] = [];
+        const warns: string[] = [];
         for (const task of params.tasks) {
-          const job = spawnJob(ctx.cwd, task);
-          jobs.push(job);
+          let job: Job;
+          try {
+            job = spawnJob(ctx.cwd, task);
+          } catch (err) {
+            warns.push(
+              `gagal melepas ${task.agent}${task.nodeId ? ` (node ${task.nodeId})` : ""}: ${(err as Error).message}`,
+            );
+            continue;
+          }
+          spawned.push(job);
           if (!task.nodeId) continue;
           const node = plan?.nodes[task.nodeId];
           if (!node) {
-            warnings.push(`nodeId "${task.nodeId}" tidak ada di plan — job tetap dilepas`);
+            warns.push(`nodeId "${task.nodeId}" tidak ada di plan — job tetap dilepas`);
             continue;
           }
           node.status = "running";
@@ -895,18 +774,19 @@ export default function (pi: ExtensionAPI) {
           plan!.trace.push({ ts: Date.now(), nodeId: node.id, status: "running", note: node.note });
         }
         if (plan) savePlan(ctx.cwd, plan);
-        ensureWatcher(ctx.cwd);
-
-        const lines = [
-          `Dilepas ${jobs.length} job latar. Pi TIDAK menunggu — lanjutkan pekerjaan lain sekarang.`,
-          "",
-          ...jobs.map((j) => `- ${jobSummary(j)} · selesai → pesan otomatis`),
-          ...warnings.map((w) => `- ⚠️ ${w}`),
-          "",
-          "Cek kapan saja: harness_jobs · hasil penuh: harness_job_result <id>. Watcher mengirim hasil sebagai pesan saat job berakhir.",
-        ];
-        return text(lines.join("\n"));
+        return { jobs: spawned, warnings: warns };
       });
+      if (jobs.length) ensureWatcher(ctx.cwd);
+
+      const lines = [
+        `Dilepas ${jobs.length} job latar. Pi TIDAK menunggu — lanjutkan pekerjaan lain sekarang.`,
+        "",
+        ...jobs.map((j) => `- ${jobSummary(j)} · selesai → pesan otomatis`),
+        ...warnings.map((w) => `- ⚠️ ${w}`),
+        "",
+        "Cek kapan saja: harness_jobs · hasil penuh: harness_job_result <id> · lanjutkan sesi sama: harness_job_send <id> \"<instruksi>\" · tutup: harness_job_close <id>. Watcher mengirim hasil sebagai pesan saat job berakhir.",
+      ];
+      return text(lines.join("\n"));
     },
   });
 
@@ -921,7 +801,8 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       lastUi = ctx;
-      const jobs = loadJobs(ctx.cwd);
+      // Finalize-on-read: job yang sudah selesai tak pernah dilaporkan "MASIH JALAN".
+      const jobs = await finalizeJobs(ctx.cwd);
       if (!jobs.length) return text("Belum ada job latar di project ini.");
       const shown = params.all ? jobs : jobs.slice(-12);
       const tailLines = Math.max(0, Math.min(40, params.tailLines ?? 0));
@@ -943,18 +824,32 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "harness_job_result",
     label: "Harness: Job Result",
-    description: "Hasil satu job latar: status, durasi, biaya, dan keluaran akhir. Job yang masih jalan membalas ekor log.",
+    description: "Hasil satu job latar: status, turn, durasi, biaya, dan keluaran akhir. Job yang masih jalan membalas ekor log; membaca hasil selesai menandai sudah dibaca (tidak dinotifikasi ulang).",
     promptSnippet: "Read one detached harness job result",
     parameters: Type.Object({
       jobId: Type.String({ description: "id job, mis. job-m1x2abcd" }),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       lastUi = ctx;
-      const job = loadJobs(ctx.cwd).find((j) => j.id === params.jobId);
-      if (!job) throw new Error(`harness_job_result: job tak dikenal: ${params.jobId}`);
+      // Finalize-on-read: job selesai tidak pernah dilaporkan "MASIH JALAN".
+      if (!loadJobs(ctx.cwd).some((j) => j.id === params.jobId)) {
+        throw new Error(`harness_job_result: job tak dikenal: ${params.jobId}`);
+      }
+      const job = await withLock(ctx.cwd, () => {
+        const found = finalizeRunningLocked(ctx.cwd).find((j) => j.id === params.jobId);
+        if (!found) throw new Error(`harness_job_result: job tak dikenal: ${params.jobId}`);
+        // Dibaca manual = sudah diterima: jangan auto-notify lagi — kecuali
+        // dibaca subagent (anak tidak boleh menahan notifikasi sesi utama).
+        if (process.env.PI_SUBAGENT !== "1" && found.status !== "running" && !found.readAt) {
+          found.readAt = Date.now();
+          saveJob(ctx.cwd, found);
+        }
+        return found;
+      });
       const header = [
         jobSummary(job),
         `agent: ${job.agent}${job.model ? ` (${job.model})` : ""}`,
+        `turn: ${job.turn ?? 1}${job.closed ? " · closed" : ""}`,
         `tugas: ${job.task}`,
       ].join("\n");
       if (job.status === "running") {
@@ -962,45 +857,178 @@ export default function (pi: ExtensionAPI) {
         return text(`${header}\n\nMASIH JALAN. Ekor log:\n${tail || "(belum ada keluaran)"}`);
       }
       const cost = typeof job.usage?.cost === "number" ? job.usage.cost : job.usage?.cost?.total;
-      const turns = job.usage.turns ? ` · ${job.usage.turns} giliran` : "";
+      const turns = job.usage?.turns ? ` · ${job.usage.turns} giliran` : "";
       const usage = job.usage
         ? `\n\nbiaya: $${(cost ?? 0).toFixed(6)} · token masuk ${job.usage.input ?? 0} / keluar ${job.usage.output ?? 0}${turns}`
         : "";
       const body = job.status === "done" ? job.result || "(tanpa keluaran teks)" : `GAGAL: ${job.error ?? "tanpa alasan"}`;
-      return text(`${header}${usage}\n\n${body.slice(0, 8000)}`);
+      const hints = [
+        `Lanjutkan: harness_job_send ${job.id} "<instruksi>"`,
+        `Tutup: harness_job_close ${job.id}`,
+        ...(job.closed ? ["(closed — reopen via harness_job_send reopen:true)"] : []),
+      ].join("\n");
+      return text(`${header}${usage}\n\n${body.slice(0, 8000)}\n\n${hints}`);
     },
   });
 
   pi.registerTool({
     name: "harness_job_cancel",
     label: "Harness: Job Cancel",
-    description: "Hentikan satu job latar (SIGTERM ke seluruh grup prosesnya) dan tandai gagal-dibatalkan.",
-    promptSnippet: "Cancel a detached harness job",
+    description:
+      "Hentikan turn job latar yang sedang berjalan (SIGTERM ke seluruh grup prosesnya) dan tandai gagal-dibatalkan. " +
+      "Job tidak ditutup — sesi tetap bisa dilanjutkan via harness_job_send.",
+    promptSnippet: "Cancel the current turn of a detached harness job",
     parameters: Type.Object({
       jobId: Type.String({ description: "id job yang dihentikan" }),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       lastUi = ctx;
+      if (process.env.PI_SUBAGENT === "1") {
+        return text("SUBAGENT GUARD: hanya orchestrator yang boleh membatalkan job latar.");
+      }
       return withLock(ctx.cwd, () => {
-        const job = loadJobs(ctx.cwd).find((j) => j.id === params.jobId);
+        // Finalize dulu: job yang sudah selesai tidak boleh dibunuh/ditimpa.
+        const job = finalizeRunningLocked(ctx.cwd).find((j) => j.id === params.jobId);
         if (!job) throw new Error(`harness_job_cancel: job tak dikenal: ${params.jobId}`);
         if (job.status !== "running") return text(`Job ${job.id} sudah ${job.status} — tidak ada yang dibatalkan.`);
-        if (job.pid) {
-          try {
-            process.kill(-job.pid, "SIGTERM");
-          } catch {
-            try {
-              process.kill(job.pid, "SIGTERM");
-            } catch {
-              /* sudah mati */
-            }
-          }
-        }
+        killJobGroup(job.pid);
         job.status = "failed";
         job.error = "dibatalkan";
         job.endedAt = Date.now();
+        job.readAt = job.endedAt; // dibatalkan manual: jangan auto-notify
+        chmodSessionFile(job.sessionFile);
         saveJob(ctx.cwd, job);
-        return text(`Job ${job.id} dibatalkan.`);
+        return text(
+          `Job ${job.id} dibatalkan (turn ${job.turn ?? 1}). Job tetap terbuka — lanjutkan dengan ` +
+            `harness_job_send ${job.id} "<instruksi>" atau tutup dengan harness_job_close ${job.id}.`,
+        );
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: "harness_job_send",
+    label: "Harness: Job Send",
+    description: [
+      "Kirim pesan lanjutan ke job sub agent yang sudah selesai (done/failed) — turn berikutnya memakai SESI/percakapan yang sama.",
+      "Job yang masih running tidak punya antrean: tunggu hasilnya atau cancel/close dulu.",
+      "Job yang closed harus dibuka dengan reopen:true (sesi tetap tersimpan).",
+    ].join(" "),
+    promptSnippet: "Continue a finished background subagent in the same session with a follow-up message",
+    promptGuidelines: [
+      "Use harness_job_send to continue the SAME background subagent conversation; the result arrives as the next harness-job message.",
+      "Use reopen:true to continue a closed job; use harness_job_close when you are done with a job.",
+    ],
+    parameters: Type.Object({
+      jobId: Type.String({ description: "id job yang dilanjutkan, mis. job-m1x2abcd" }),
+      message: Type.String({ description: "Pesan/instruksi lanjutan untuk turn berikutnya" }),
+      reopen: Type.Optional(Type.Boolean({ description: "true = buka kembali job yang sudah closed (sesi tetap sama)" })),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      lastUi = ctx;
+      if (process.env.PI_SUBAGENT === "1") {
+        return text(
+          "SUBAGENT GUARD: hanya orchestrator yang boleh melanjutkan job latar. " +
+            "Laporkan hasil dan bukti di balasan akhir Anda.",
+        );
+      }
+      const outcome = await withLock(ctx.cwd, () => {
+        // Finalize-on-read dulu: job selesai tidak boleh dianggap masih running.
+        const job = finalizeRunningLocked(ctx.cwd).find((j) => j.id === params.jobId);
+        if (!job) throw new Error(`harness_job_send: job tak dikenal: ${params.jobId}`);
+
+        const reopen = params.reopen === true;
+        const gate = canSendTurn(job, reopen);
+        if (!gate.ok) {
+          if (gate.reason === "running") {
+            return {
+              spawned: false,
+              out:
+                `Job ${job.id} masih running — belum bisa dikirimi pesan (tidak ada antrean). ` +
+                `Tunggu hasilnya (pesan harness-job), atau batalkan/tutup dulu: harness_job_cancel ${job.id} · harness_job_close ${job.id}.`,
+            };
+          }
+          return {
+            spawned: false,
+            out:
+              `Job ${job.id} sudah ditutup (closed). Sesi percakapan masih tersimpan di ${job.sessionFile ?? "-"}` +
+              ` — panggil ulang harness_job_send dengan reopen:true untuk melanjutkan.`,
+          };
+        }
+
+        const spec = findAgent(ctx.cwd, job.agent);
+        if (!spec) {
+          return {
+            spawned: false,
+            out: `Job ${job.id}: agent "${job.agent}" tak dikenal — tidak bisa melanjutkan turn.`,
+          };
+        }
+        if (!job.sessionFile) job.sessionFile = path.resolve(jobsDir(ctx.cwd), `${job.id}.session.jsonl`);
+        const newTurn = (job.turn ?? 1) + 1;
+        const now = Date.now();
+        // Prefix wajib: pesan lanjutan dikirim setelah `--`, jadi prompt berawalan
+        // `@` akan diperlakukan pi sebagai file arg ("File not found").
+        const pid = spawnTurnRunner(ctx.cwd, job, spec, `Lanjutan: ${params.message}`, newTurn);
+        beginNextTurn(job, { pid, now, reopen });
+        saveJob(ctx.cwd, job);
+        return {
+          spawned: true,
+          out: [
+            `Job ${job.id} dilanjutkan — turn ${job.turn} berjalan di latar (sesi ${job.sessionFile}). Pi TIDAK menunggu.`,
+            "Hasil turn ini akan dikirim sebagai pesan harness-job saat selesai.",
+          ].join("\n"),
+        };
+      });
+      if (outcome.spawned) ensureWatcher(ctx.cwd);
+      return text(outcome.out);
+    },
+  });
+
+  pi.registerTool({
+    name: "harness_job_close",
+    label: "Harness: Job Close",
+    description: [
+      "Tutup job latar: bila masih running, hentikan grup prosesnya lalu tandai failed 'ditutup'.",
+      "Sesi percakapan tetap tersimpan dan job tidak auto-notify lagi; lanjutkan nanti dengan harness_job_send reopen:true.",
+      "Idempotent bila job sudah closed.",
+    ].join(" "),
+    promptSnippet: "Close a background subagent job (session kept for reopen)",
+    parameters: Type.Object({
+      jobId: Type.String({ description: "id job yang ditutup" }),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      lastUi = ctx;
+      if (process.env.PI_SUBAGENT === "1") {
+        return text("SUBAGENT GUARD: hanya orchestrator yang boleh menutup job latar.");
+      }
+      return withLock(ctx.cwd, () => {
+        const job = finalizeRunningLocked(ctx.cwd).find((j) => j.id === params.jobId);
+        if (!job) throw new Error(`harness_job_close: job tak dikenal: ${params.jobId}`);
+        const now = Date.now();
+        let changed = false;
+        if (job.status === "running") {
+          killJobGroup(job.pid);
+          job.status = "failed";
+          job.error = "ditutup";
+          job.endedAt = now;
+          chmodSessionFile(job.sessionFile);
+          changed = true;
+        }
+        if (!job.closed) {
+          job.closed = true;
+          job.closedAt = now;
+          changed = true;
+        }
+        if (!job.readAt) {
+          job.readAt = now; // ditutup manual: jangan auto-notify
+          changed = true;
+        }
+        if (changed) saveJob(ctx.cwd, job);
+        const session = job.sessionFile ? ` Sesi percakapan tetap tersimpan: ${job.sessionFile}.` : "";
+        return text(
+          `Job ${job.id} ditutup (closed, status ${job.status}).${session} ` +
+            `Lanjutkan nanti dengan harness_job_send ${job.id} "<instruksi>" reopen:true.`,
+        );
       });
     },
   });
@@ -1009,21 +1037,33 @@ export default function (pi: ExtensionAPI) {
     description: "Job harness latar: status ringkas, atau hasil lengkap dengan /harness-jobs <id>",
     handler: async (args, ctx) => {
       lastUi = ctx;
-      const jobs = loadJobs(ctx.cwd);
-      if (!jobs.length) {
+      if (!loadJobs(ctx.cwd).length) {
         ctx.ui.notify("Belum ada job latar.", "info");
         return;
       }
       const wanted = args.trim();
       if (wanted) {
-        const job = jobs.find((j) => j.id === wanted);
+        // Finalize-on-read: job selesai tidak pernah dilaporkan "MASIH JALAN".
+        const job = await withLock(ctx.cwd, () => {
+          const found = finalizeRunningLocked(ctx.cwd).find((j) => j.id === wanted);
+          if (process.env.PI_SUBAGENT !== "1" && found && found.status !== "running" && !found.readAt) {
+            found.readAt = Date.now();
+            saveJob(ctx.cwd, found);
+          }
+          return found;
+        });
         if (!job) {
           ctx.ui.notify(`Job ${wanted} tidak dikenal.`, "warning");
           return;
         }
-        ctx.ui.notify(`${jobSummary(job)}\n${job.result ?? job.error ?? "(belum ada hasil)"}`.slice(0, 1500), "info");
+        const body =
+          job.status === "running"
+            ? `MASIH JALAN. Ekor log:\n${tailFile(jobFile(ctx.cwd, job.id, "log"), 1500) || "(belum ada keluaran)"}`
+            : job.result ?? job.error ?? "(belum ada hasil)";
+        ctx.ui.notify(`${jobSummary(job)}\n${body}`.slice(0, 1500), "info");
         return;
       }
+      const jobs = await finalizeJobs(ctx.cwd);
       const running = jobs.filter((j) => j.status === "running").length;
       const lines = jobs.slice(-6).map(jobSummary);
       ctx.ui.notify(`${jobs.length} job · ${running} jalan\n${lines.join("\n")}`, "info");

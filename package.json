@@ -18,6 +18,6 @@
     "extensions": ["./extensions"]
   },
   "scripts": {
-    "test": "node --experimental-strip-types test/cleanup.test.mjs"
+    "test": "node --experimental-strip-types test/cleanup.test.mjs && node --experimental-strip-types test/jobs.test.mjs"
   }
 }
